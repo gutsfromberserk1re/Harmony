@@ -344,3 +344,27 @@ button, input { font-family: var(--mono); }
 .dlg.info .dlg-title { flex: none; margin-bottom: 4px; }
 .dlg.info .dlg-msg { flex: none; display: block; white-space: pre-line; line-height: 1.5; }
 .dlg.info .dlg-btns { margin-top: 8px; }
+
+/* ---------------------------------------------------------------- listen along */
+
+.la-badge { width: auto; padding: 0 8px; font-size: 9pt; text-shadow: 0 0 10px var(--acc); }
+.la-badge[hidden] { display: none; }
+
+.dlg.la { width: 470px; height: auto; max-height: calc(100% - 16px); }
+.dlg.la .dlg-title { flex: none; margin-bottom: 2px; }
+.la-body { display: flex; flex-direction: column; gap: 6px; }
+.la-msg { font-size: 9pt; line-height: 1.4; color: #d0d0d0; min-height: 1.2em; }
+.dlg.la textarea {
+  padding: 4px 8px;
+  font: 8pt/1.35 var(--mono);
+  color: #fff;
+  outline: none;
+  resize: none;
+  word-break: break-all;
+  background: rgba(0, 0, 0, 0.6);
+  border: 1px solid var(--acc);
+  border-radius: 4px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.dlg-btns button:disabled { opacity: 0.4; cursor: default; }

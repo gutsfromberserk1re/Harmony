@@ -126,6 +126,19 @@
     idleSince: 0,        // since when the player has been stopped with nothing scheduled
   };
 
+  // Listen Along: 'off' | 'host' | 'guest'. Only the track, position and play/pause travel between
+  // peers; every listener streams the audio itself.
+  const LA = {
+    role: 'off',
+    peers: new Set(),     // host: connected listeners {pc, ch}
+    pc: null,             // guest: connection to the host
+    ch: null,
+    oneWay: 0,            // guest: estimated one-way latency to the host (ms)
+    hostPlaying: false,   // guest: what the host is doing right now
+    lastHostMsg: 0,
+    timers: [],
+  };
+
   let cfg = { presence_enabled: false, discord_icon_key: 'harmony' };
   let hasCookies = false;
   let sidebarExpanded = true;
@@ -559,6 +572,7 @@
   }
 
   function onTrackSelected(row) {
+    if (guestLocked()) return;
     if (P.tracks.length && row >= 0 && row < P.tracks.length) {
       P.queue = P.tracks;
       P.queuePlaylist = P.currentPlaylist;
@@ -645,17 +659,21 @@
     if (el) adoptPreloaded(el);
     else audio.src = url;
     updateDuration();
-    audio.play().catch((err) => {
-      const reason = `${err?.name || 'PlaybackError'}: ${err?.message || String(err)}`;
-      P.lastError = `audio.play() rejected - ${reason}`;
-      console.warn('[Harmony] audio.play() rejected', {
-        trackId: P.queue[P.currentIndex]?.id,
-        reason,
-        mediaErrorCode: audio.error?.code ?? null,
-        readyState: audio.readyState,
-        networkState: audio.networkState,
+    if (LA.role === 'guest' && !LA.hostPlaying) {
+      P.userPaused = true;               // the host is paused or still loading: stay ready, don't start
+    } else {
+      audio.play().catch((err) => {
+        const reason = `${err?.name || 'PlaybackError'}: ${err?.message || String(err)}`;
+        P.lastError = `audio.play() rejected - ${reason}`;
+        console.warn('[Harmony] audio.play() rejected', {
+          trackId: P.queue[P.currentIndex]?.id,
+          reason,
+          mediaErrorCode: audio.error?.code ?? null,
+          readyState: audio.readyState,
+          networkState: audio.networkState,
+        });
       });
-    });
+    }
     refreshPresence();
   }
 
@@ -817,6 +835,10 @@
   function handleTrackEnd() {
     if (P.endHandled || !P.active) return;
     P.endHandled = true;
+    if (LA.role === 'guest') {                     // the host picks what comes next
+      ui.now.textContent = 'Waiting for the host...';
+      return;
+    }
     if (S.repeat && P.currentIndex >= 0) {
       P.endHandled = false;
       P.allowJumpUntil = nowS() + 3;
@@ -1080,6 +1102,7 @@
   // ------------------------------------------------------------- transport
 
   function togglePlay() {
+    if (guestLocked()) return;
     const state = playbackState();
     if (state === 'playing') {
       P.userPaused = true;
@@ -1136,7 +1159,7 @@
   }
 
   function playNext() {
-    if (!P.queue.length) return;
+    if (!P.queue.length || guestLocked()) return;
     if (S.shuffle) {
       if (P.currentIndex >= 0) {
         P.shuffleHistory.push(P.currentIndex);
@@ -1149,7 +1172,7 @@
   }
 
   function playPrevious() {
-    if (!P.queue.length) return;
+    if (!P.queue.length || guestLocked()) return;
     if (S.shuffle && P.shuffleHistory.length) {
       playTrack(P.shuffleHistory.pop());
     } else {
@@ -1187,6 +1210,7 @@
   const adjustVolume = (delta) => setVolume(audio.volume + delta);
 
   function seekBy(ms) {
+    if (guestLocked()) return;
     const dur = effectiveDurationMs();
     if (dur <= 0) return;
     const target = clamp(positionMs() + ms, 0, dur);
@@ -1198,6 +1222,10 @@
   }
 
   function onSliderReleased() {
+    if (guestLocked()) {                           // the host decides: snap back to where we are
+      slider.setValue(positionMs());
+      return;
+    }
     const target = slider.value;
     P.allowJumpUntil = nowS() + 3;
     P.lastPos = target;
@@ -1214,6 +1242,7 @@
   // ------------------------------------------------------------- discord status
 
   function refreshPresence() {
+    laBroadcast();
     if (!cfg.presence_enabled) return;
     const send = (activity) => invoke('set_presence', { activity }).catch(() => {});
     if (!S.discordOn || !P.active || !(P.currentIndex >= 0 && P.currentIndex < P.queue.length)) {
@@ -1251,6 +1280,405 @@
     S.discordOn = !S.discordOn;
     persist();
     refreshPresence();
+  }
+
+  // ------------------------------------------------------------- listen along
+  // No server: the two apps connect directly (WebRTC) and the invite / reply "codes" the users swap
+  // are the handshake. The host broadcasts what it is playing; guests follow and cannot skip or seek.
+
+  const LA_ICE = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+  const LA_HEARTBEAT_MS = 2500;   // host: how often the position is re-sent
+  const LA_DRIFT_MS = 2000;       // guest: how far off the host before seeking
+  const LA_SILENCE_MS = 20000;    // guest: no word from the host for this long = connection lost
+
+  const guestLocked = () => {
+    if (LA.role !== 'guest') return false;
+    ui.now.textContent = 'Listening along: the host controls playback';
+    return true;
+  };
+
+  // ---- codes
+
+  async function laPack(desc) {
+    const raw = new TextEncoder().encode(JSON.stringify({ type: desc.type, sdp: desc.sdp }));
+    const zipped = new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+    const bytes = new Uint8Array(await new Response(zipped).arrayBuffer());
+    let bin = '';
+    bytes.forEach((b) => { bin += String.fromCharCode(b); });
+    return 'HRM1.' + btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  async function laUnpack(text, expected) {
+    const m = /HRM1\.([A-Za-z0-9_-]+)/.exec(String(text || '').replace(/\s+/g, ''));
+    if (!m) throw new Error('That is not a Harmony code.');
+    try {
+      const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
+      const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+      const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+      const plain = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+      const desc = JSON.parse(await new Response(plain).text());
+      if (desc.type !== expected || typeof desc.sdp !== 'string') throw new Error('wrong kind');
+      return desc;
+    } catch {
+      throw new Error(expected === 'offer'
+        ? 'That code is damaged, or it is a reply code. Paste the invite code from the host.'
+        : 'That code is damaged, or it is an invite code. Paste the reply code from your friend.');
+    }
+  }
+
+  // Waits until every network candidate is inside the description, so one code is enough.
+  function laGathered(pc) {
+    return new Promise((resolve) => {
+      if (pc.iceGatheringState === 'complete') return resolve();
+      const done = () => {
+        clearTimeout(timer);
+        pc.removeEventListener('icegatheringstatechange', check);
+        resolve();
+      };
+      const check = () => { if (pc.iceGatheringState === 'complete') done(); };
+      const timer = setTimeout(done, 5000);
+      pc.addEventListener('icegatheringstatechange', check);
+    });
+  }
+
+  const laSend = (ch, msg) => { if (ch && ch.readyState === 'open') ch.send(JSON.stringify(msg)); };
+
+  // ---- host
+
+  function laSnapshot() {
+    const track = P.active && P.currentIndex >= 0 ? P.queue[P.currentIndex] : null;
+    if (!track) return { t: 'state', track: null };
+    const state = playbackState();
+    return {
+      t: 'state',
+      track: { id: track.id, title: track.title, secs: track.secs || 0 },
+      pos: state === 'stopped' ? P.lastPos : positionMs(),
+      // while the host is still loading, guests load too but wait for it to actually start
+      playing: !P.userPaused && !P.resolving && !P.loading && state !== 'paused',
+    };
+  }
+
+  function laBroadcast() {
+    if (LA.role !== 'host' || !LA.peers.size) return;
+    const msg = laSnapshot();
+    for (const peer of LA.peers) laSend(peer.ch, msg);
+  }
+
+  async function laNewInvite() {
+    const pc = new RTCPeerConnection(LA_ICE);
+    const ch = pc.createDataChannel('harmony');
+    const peer = { pc, ch };
+    const drop = () => {
+      if (LA.peers.delete(peer)) laRefreshBadge();
+    };
+    ch.onopen = () => {
+      LA.role = 'host';
+      LA.peers.add(peer);
+      laSend(ch, laSnapshot());
+      laStartTimers();
+      laRefreshBadge();
+    };
+    ch.onmessage = (e) => {
+      let m; try { m = JSON.parse(e.data); } catch { return; }
+      if (m.t === 'ping') laSend(ch, { t: 'pong', n: m.n });
+    };
+    ch.onclose = drop;
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') { drop(); pc.close(); }
+    };
+    await pc.setLocalDescription(await pc.createOffer());
+    await laGathered(pc);
+    return { peer, code: await laPack(pc.localDescription) };
+  }
+
+  async function laAcceptReply(peer, text) {
+    await peer.pc.setRemoteDescription(await laUnpack(text, 'answer'));
+  }
+
+  // ---- guest
+
+  async function laAnswerInvite(text) {
+    const offer = await laUnpack(text, 'offer');
+    const pc = new RTCPeerConnection(LA_ICE);
+    let onOpen;
+    const link = { pc, opened: new Promise((r) => { onOpen = r; }) };
+    pc.ondatachannel = (e) => {
+      const ch = e.channel;
+      ch.onopen = () => laJoined(pc, ch, onOpen);
+      ch.onmessage = (ev) => laOnHostMessage(ev.data);
+      ch.onclose = () => { if (LA.ch === ch) laLeave('The host ended the session, or the connection dropped.'); };
+    };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' && LA.pc === pc) laLeave('The connection to the host failed.');
+    };
+    await pc.setRemoteDescription(offer);
+    await pc.setLocalDescription(await pc.createAnswer());
+    await laGathered(pc);
+    link.code = await laPack(pc.localDescription);
+    return link;
+  }
+
+  function laJoined(pc, ch, resolve) {
+    LA.role = 'guest';
+    LA.pc = pc;
+    LA.ch = ch;
+    LA.lastHostMsg = Date.now();
+    LA.hostPlaying = false;
+    if (P.active) { P.userPaused = true; audio.pause(); }   // stop our own music, the host's arrives next
+    laStartTimers();
+    laSend(ch, { t: 'ping', n: Date.now() });
+    laRefreshBadge();
+    ui.now.textContent = 'Connected: waiting for the host...';
+    resolve?.();
+  }
+
+  function laOnHostMessage(raw) {
+    let m; try { m = JSON.parse(raw); } catch { return; }
+    LA.lastHostMsg = Date.now();
+    if (m.t === 'pong') {
+      LA.oneWay = clamp((Date.now() - m.n) / 2, 0, 1500);
+    } else if (m.t === 'state') {
+      laApply(m);
+    }
+  }
+
+  function laApply(s) {
+    LA.hostPlaying = !!(s.track && s.playing);
+    if (!s.track) {
+      if (P.active) { P.userPaused = true; audio.pause(); }
+      ui.now.textContent = 'Listening along: the host is not playing anything';
+      return;
+    }
+    const target = Math.max(0, (s.pos || 0) + (s.playing ? LA.oneWay : 0));
+    const cur = P.queue[P.currentIndex];
+
+    if (!P.active || !cur || cur.id !== s.track.id) {         // new track: switch to it
+      P.queue = [{ id: s.track.id, title: s.track.title, secs: s.track.secs || 0 }];
+      P.queuePlaylist = 'Listen Along';
+      P.skipStreak = 0;
+      resetShuffle();
+      list.select(-1);
+      playTrack(0, s.playing && target > 1500 ? target : 0);
+      return;
+    }
+    if (P.resolving) return;                                 // still looking up the stream: the next update will sync it
+
+    const state = playbackState();
+    if (state === 'stopped') {                               // we finished before the host did (it repeats or seeked back)
+      if (P.endHandled && s.playing && !retryPending()) playTrack(0, target > 1500 ? target : 0);
+      return;
+    }
+    if (s.playing && state === 'paused') { P.userPaused = false; audio.play().catch(() => {}); }
+    else if (!s.playing && state === 'playing') { P.userPaused = true; audio.pause(); }
+
+    if (P.loading && state === 'playing') return;            // buffering after a (re)start: let it settle first
+    if (Math.abs(positionMs() - target) > (s.playing ? LA_DRIFT_MS : 800)) {
+      P.allowJumpUntil = nowS() + 3;
+      P.lastPos = target;
+      P.resumeFloor = 0;
+      setPosition(target);
+    }
+  }
+
+  // ---- session
+
+  function laStartTimers() {
+    if (LA.timers.length) return;
+    LA.timers.push(setInterval(() => {
+      if (LA.role === 'host') laBroadcast();
+      else if (LA.role === 'guest') {
+        laSend(LA.ch, { t: 'ping', n: Date.now() });
+        if (Date.now() - LA.lastHostMsg > LA_SILENCE_MS) laLeave('Lost contact with the host.');
+      }
+    }, LA_HEARTBEAT_MS));
+  }
+
+  function laLeave(reason) {
+    const wasGuest = LA.role === 'guest';
+    const wasHost = LA.role === 'host';
+    if (wasHost) for (const peer of LA.peers) { laSend(peer.ch, { t: 'bye' }); try { peer.pc.close(); } catch {} }
+    LA.peers.clear();
+    if (LA.ch) LA.ch.onclose = null;
+    try { LA.pc?.close(); } catch {}
+    LA.pc = LA.ch = null;
+    LA.timers.forEach(clearInterval);
+    LA.timers = [];
+    LA.role = 'off';
+    if (wasGuest && P.active) { P.userPaused = true; audio.pause(); }
+    laRefreshBadge();
+    if (wasGuest) ui.now.textContent = '';
+    if (reason) info('Listen Along', reason);
+  }
+
+  // ---- UI
+
+  const laBadge = $('la-badge');
+
+  function laRefreshBadge() {
+    if (LA.role === 'host') {
+      laBadge.hidden = false;
+      laBadge.textContent = `🎧 ${LA.peers.size}`;
+      laBadge.title = `Hosting a listen along (${LA.peers.size} listening)`;
+    } else if (LA.role === 'guest') {
+      laBadge.hidden = false;
+      laBadge.textContent = '🎧 Listening along';
+      laBadge.title = 'Click to leave the listen along';
+    } else {
+      laBadge.hidden = true;
+    }
+  }
+
+  function laMenuItems() {
+    if (LA.role === 'host') {
+      return [
+        { label: 'Invite a listener...', onClick: laHostDialog },
+        { label: `End session (${LA.peers.size} listening)`, onClick: () => laLeave() },
+      ];
+    }
+    if (LA.role === 'guest') return [{ label: 'Leave session', onClick: () => laLeave() }];
+    return [
+      { label: 'Host a session...', onClick: laHostDialog },
+      { label: 'Join a session...', onClick: laJoinDialog },
+    ];
+  }
+
+  laBadge.addEventListener('click', () => {
+    const r = laBadge.getBoundingClientRect();
+    showMenu(laMenuItems(), r.left, r.bottom + 4);
+  });
+
+  // A dialog with a list of rows (text, code boxes) and buttons.
+  function laDialog(title) {
+    const wrap = document.createElement('div');
+    wrap.className = 'dlg-wrap';
+    wrap.innerHTML = '<div class="dlg la"><div class="dlg-title"></div><div class="la-body"></div><div class="dlg-btns"></div></div>';
+    wrap.querySelector('.dlg-title').textContent = title;
+    const body = wrap.querySelector('.la-body');
+    const btns = wrap.querySelector('.dlg-btns');
+    document.body.appendChild(wrap);
+    modalOpen++;
+    let closed = false;
+    const d = {
+      onClose: null,
+      close() {
+        if (closed) return;
+        closed = true;
+        document.removeEventListener('keydown', onKey, true);
+        wrap.remove();
+        modalOpen--;
+        d.onClose?.();
+      },
+      text(msg) {
+        const el = document.createElement('div');
+        el.className = 'la-msg';
+        el.textContent = msg;
+        body.appendChild(el);
+        return el;
+      },
+      box(readOnly) {
+        const el = document.createElement('textarea');
+        el.rows = 3;
+        el.readOnly = readOnly;
+        el.spellcheck = false;
+        body.appendChild(el);
+        return el;
+      },
+      button(label, onClick) {
+        const b = document.createElement('button');
+        b.textContent = label;
+        b.tabIndex = -1;
+        b.addEventListener('click', () => onClick(b));
+        btns.appendChild(b);
+        return b;
+      },
+    };
+    const onKey = (e) => { if (e.key === 'Escape') d.close(); };
+    document.addEventListener('keydown', onKey, true);
+    return d;
+  }
+
+  async function laCopy(text, box) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      box.focus();
+      box.select();
+      try { return document.execCommand('copy'); } catch { return false; }
+    }
+  }
+
+  async function laPaste(box) {
+    try { box.value = (await navigator.clipboard.readText()).trim(); } catch { box.focus(); }
+  }
+
+  async function laHostDialog() {
+    const d = laDialog('Invite a listener');
+    const status = d.text('Preparing an invite code...');
+    let invite = null;
+    let finished = false;
+    d.onClose = () => { if (!finished && invite) { try { invite.peer.pc.close(); } catch {} } };
+
+    try {
+      invite = await laNewInvite();
+    } catch (e) {
+      status.textContent = 'Could not create an invite: ' + (e?.message || e);
+      d.button('Close', d.close);
+      return;
+    }
+    status.textContent = '1. Send this invite code to your friend:';
+    const out = d.box(true);
+    out.value = invite.code;
+    d.text('2. Paste the reply code they send back:');
+    const inp = d.box(false);
+    const msg = d.text('');
+
+    const peer = invite.peer;
+    const prevOpen = peer.ch.onopen;
+    peer.ch.onopen = (e) => { prevOpen(e); finished = true; d.close(); };
+
+    d.button('Copy invite', async (b) => { b.textContent = (await laCopy(invite.code, out)) ? 'Copied!' : 'Copy failed'; });
+    d.button('Paste reply', () => laPaste(inp));
+    d.button('Connect', async () => {
+      try {
+        msg.textContent = 'Connecting...';
+        await laAcceptReply(peer, inp.value);
+      } catch (e) {
+        msg.textContent = e.message || String(e);
+      }
+    });
+    d.button('Cancel', d.close);
+  }
+
+  async function laJoinDialog() {
+    const d = laDialog('Join a listen along');
+    d.text('Paste the invite code from your friend:');
+    const inp = d.box(false);
+    const msg = d.text('');
+    let link = null;
+    let finished = false;
+    d.onClose = () => { if (!finished && link) { try { link.pc.close(); } catch {} } };
+
+    d.button('Paste', () => laPaste(inp));
+    const go = d.button('Join', async () => {
+      go.disabled = true;
+      msg.textContent = 'Working out a connection...';
+      try {
+        link = await laAnswerInvite(inp.value);
+      } catch (e) {
+        msg.textContent = e.message || String(e);
+        go.disabled = false;
+        return;
+      }
+      go.remove();
+      inp.parentNode.querySelector('.la-msg').textContent = 'Send this reply code back to the host:';
+      inp.readOnly = true;
+      inp.value = link.code;
+      msg.textContent = 'Waiting for the host to connect...';
+      d.button('Copy reply', async (b) => { b.textContent = (await laCopy(link.code, inp)) ? 'Copied!' : 'Copy failed'; });
+      link.opened.then(() => { finished = true; d.close(); });
+    });
+    d.button('Cancel', d.close);
   }
 
   // ------------------------------------------------------------- popup menu
@@ -1390,6 +1818,7 @@
         })),
       },
     ];
+    items.push({ label: '🎧 Listen Along', sub: laMenuItems() });
     items.push({ label: '🍪 Import cookies.txt', onClick: importCookies });
     items.push({ label: '❓ How to get cookies', onClick: showCookieGuide });
     if (hasCookies) items.push({ label: '🧹 Remove cookies', onClick: removeCookies });

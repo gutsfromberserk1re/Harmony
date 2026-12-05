@@ -23,6 +23,7 @@ Remake of the original python software
 ## ✨ Highlights
 
 - Discord rich presence
+- **Listen Along**: play the same song in sync with friends (no account or server needed)
 - **EXTREMELY** Lightweight only 5 mb of ram usage (aside from the webview it runs which consumes around 50 soooo 55-60 in total)
 - super clean
 - Cookies are optional 
@@ -115,3 +116,15 @@ YouTube may require a fresh signed-in cookie export and, in some cases, a Proof-
 The Windows build fetches the version-matched `bgutil-ytdlp-pot-provider` plugin and server. Harmony installs the plugin next to its own yt-dlp executable and starts the provider server on loopback only when a YouTube extraction runs. The provider is stopped after three minutes without extraction activity. The `mweb` client is included as a fallback, with the imported cookies file tried for that client when available.
 
 The provider is a third-party component (GPL-3.0); its source and license are included as application resources in the Windows build. YouTube can still refuse playback for account/IP restrictions or other enforcement changes, so this improves PO-token handling but is not a guarantee that every track will work. Do not share `cookies.txt` or the provider's logs if they contain account/session information.
+
+
+---
+## 🎧 Listen Along
+
+Right-click the Harmony icon → **Listen Along**.
+
+**Host:** *Host a session…* → send the invite code to your friend → paste the reply code they send back → *Connect*. Use *Invite a listener…* from the 🎧 badge in the title bar to add more people.
+
+**Guest:** *Join a session…* → paste the invite code → send the reply code back to the host. Once connected you follow whatever the host plays (track, pause/resume, seeking); skip/seek/pause are locked while you listen along, volume stays yours. Everyone streams the audio themselves, only the track and position are shared.
+
+Connections are direct (WebRTC with a public STUN server, no server of ours). On rare strict networks (symmetric NAT) a direct connection may not be possible.
