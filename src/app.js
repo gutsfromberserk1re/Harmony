@@ -131,6 +131,9 @@
   const LA = {
     role: 'off',
     peers: new Set(),     // host: connected listeners {pc, ch}
+    sig: null,            // host: connection to the broker (kept open so more friends can join)
+    code: '',             // host: the room code
+    pending: null,
     pc: null,             // guest: connection to the host
     ch: null,
     oneWay: 0,            // guest: estimated one-way latency to the host (ms)
@@ -1297,47 +1300,46 @@
     return true;
   };
 
-  // ---- codes
+  // ---- room codes
+  // A small public broker (the free PeerJS cloud, speaking its plain WebSocket protocol) only introduces
+  // the two apps to each other. Once connected, everything flows directly between them.
 
-  async function laPack(desc) {
-    const raw = new TextEncoder().encode(JSON.stringify({ type: desc.type, sdp: desc.sdp }));
-    const zipped = new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate-raw'));
-    const bytes = new Uint8Array(await new Response(zipped).arrayBuffer());
-    let bin = '';
-    bytes.forEach((b) => { bin += String.fromCharCode(b); });
-    return 'HRM1.' + btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  }
+  const LA_SIGNAL = 'wss://0.peerjs.com:443/peerjs?key=peerjs';
+  const LA_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';   // no 0/O/1/I
+  const LA_CODE_LEN = 5;
+  const LA_MAX_LISTENERS = 8;
+  const laRandom = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => LA_ALPHABET[b % 32]).join('');
+  const laPeerId = (code) => 'harmony-' + code;
+  const laCleanCode = (text) => String(text || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 
-  async function laUnpack(text, expected) {
-    const m = /HRM1\.([A-Za-z0-9_-]+)/.exec(String(text || '').replace(/\s+/g, ''));
-    if (!m) throw new Error('That is not a Harmony code.');
-    try {
-      const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
-      const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
-      const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
-      const plain = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-      const desc = JSON.parse(await new Response(plain).text());
-      if (desc.type !== expected || typeof desc.sdp !== 'string') throw new Error('wrong kind');
-      return desc;
-    } catch {
-      throw new Error(expected === 'offer'
-        ? 'That code is damaged, or it is a reply code. Paste the invite code from the host.'
-        : 'That code is damaged, or it is an invite code. Paste the reply code from your friend.');
-    }
-  }
-
-  // Waits until every network candidate is inside the description, so one code is enough.
-  function laGathered(pc) {
-    return new Promise((resolve) => {
-      if (pc.iceGatheringState === 'complete') return resolve();
-      const done = () => {
-        clearTimeout(timer);
-        pc.removeEventListener('icegatheringstatechange', check);
-        resolve();
+  // Connects to the broker as `id`. Rejects with .code 'taken' if somebody already uses that id.
+  function laSignal(id, onMessage) {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(`${LA_SIGNAL}&id=${id}&token=${laRandom(12)}`);
+      let beat = 0, opened = false;
+      const fail = (msg, code) => { clearTimeout(timer); const e = new Error(msg); e.code = code; reject(e); try { ws.close(); } catch {} };
+      const timer = setTimeout(() => fail('Could not reach the connection service.', 'unreachable'), 8000);
+      const sig = {
+        send: (m) => { if (ws.readyState === 1) ws.send(JSON.stringify(m)); },
+        close: () => { clearInterval(beat); onMessage = null; try { ws.close(); } catch {} },
       };
-      const check = () => { if (pc.iceGatheringState === 'complete') done(); };
-      const timer = setTimeout(done, 5000);
-      pc.addEventListener('icegatheringstatechange', check);
+      ws.onmessage = (ev) => {
+        let m; try { m = JSON.parse(ev.data); } catch { return; }
+        if (m.type === 'OPEN') {
+          opened = true;
+          clearTimeout(timer);
+          beat = setInterval(() => sig.send({ type: 'HEARTBEAT' }), 5000);
+          resolve(sig);
+        } else if (m.type === 'ID-TAKEN') {
+          fail('That code is already in use.', 'taken');
+        } else if (m.type === 'ERROR') {
+          fail(m.payload?.msg || 'The connection service refused us.', 'error');
+        } else {
+          onMessage?.(m);
+        }
+      };
+      ws.onerror = () => { if (!opened) fail('Could not reach the connection service.', 'unreachable'); };
+      ws.onclose = () => { clearInterval(beat); if (!opened) fail('Could not reach the connection service.', 'unreachable'); };
     });
   }
 
@@ -1364,61 +1366,119 @@
     for (const peer of LA.peers) laSend(peer.ch, msg);
   }
 
-  async function laNewInvite() {
-    const pc = new RTCPeerConnection(LA_ICE);
-    const ch = pc.createDataChannel('harmony');
-    const peer = { pc, ch };
-    const drop = () => {
-      if (LA.peers.delete(peer)) laRefreshBadge();
-    };
-    ch.onopen = () => {
-      LA.role = 'host';
-      LA.peers.add(peer);
-      laSend(ch, laSnapshot());
-      laStartTimers();
-      laRefreshBadge();
-    };
-    ch.onmessage = (e) => {
-      let m; try { m = JSON.parse(e.data); } catch { return; }
-      if (m.t === 'ping') laSend(ch, { t: 'pong', n: m.n });
-    };
-    ch.onclose = drop;
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') { drop(); pc.close(); }
-    };
-    await pc.setLocalDescription(await pc.createOffer());
-    await laGathered(pc);
-    return { peer, code: await laPack(pc.localDescription) };
+  // Opens the session: reserves a fresh code at the broker and starts answering guests.
+  async function laHostStart() {
+    if (LA.role === 'host') return LA.code;
+    let sig = null, code = '';
+    const pending = new Map();                       // guest broker id -> its connection
+    const onMessage = (m) => laHostSignal(sig, pending, m);
+    for (let i = 0; i < 6 && !sig; i++) {
+      code = laRandom(LA_CODE_LEN);
+      try { sig = await laSignal(laPeerId(code), onMessage); }
+      catch (e) { if (e.code !== 'taken') throw e; }
+    }
+    if (!sig) throw new Error('Could not reserve a code. Try again.');
+    LA.role = 'host';
+    LA.sig = sig;
+    LA.code = code;
+    LA.pending = pending;
+    laStartTimers();
+    laRefreshBadge();
+    return code;
   }
 
-  async function laAcceptReply(peer, text) {
-    await peer.pc.setRemoteDescription(await laUnpack(text, 'answer'));
+  function laHostSignal(sig, pending, m) {
+    const from = m.src;
+    if (!from) return;
+    if (m.type === 'OFFER') {
+      if (LA.peers.size >= LA_MAX_LISTENERS) return;
+      pending.get(from)?.pc.close();
+      const pc = new RTCPeerConnection(LA_ICE);
+      const peer = { pc, ch: null };
+      const drop = () => { if (LA.peers.delete(peer)) laRefreshBadge(); };
+      pc.ondatachannel = (e) => {
+        const ch = peer.ch = e.channel;
+        ch.onopen = () => {
+          LA.peers.add(peer);
+          laSend(ch, laSnapshot());
+          laRefreshBadge();
+          laHostDialogUpdate?.();
+        };
+        ch.onmessage = (ev) => {
+          let msg; try { msg = JSON.parse(ev.data); } catch { return; }
+          if (msg.t === 'ping') laSend(ch, { t: 'pong', n: msg.n });
+        };
+        ch.onclose = drop;
+      };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') { drop(); pending.delete(from); pc.close(); }
+      };
+      pc.onicecandidate = (e) => {
+        if (e.candidate) sig.send({ type: 'CANDIDATE', dst: from, payload: { candidate: e.candidate } });
+      };
+      peer.ready = (async () => {
+        await pc.setRemoteDescription(m.payload.sdp);
+        await pc.setLocalDescription(await pc.createAnswer());
+        sig.send({ type: 'ANSWER', dst: from, payload: { sdp: pc.localDescription } });
+      })().catch(() => {});
+      pending.set(from, peer);
+    } else if (m.type === 'CANDIDATE') {
+      const peer = pending.get(from);
+      peer?.ready.then(() => peer.pc.addIceCandidate(m.payload.candidate)).catch(() => {});
+    }
   }
 
   // ---- guest
 
-  async function laAnswerInvite(text) {
-    const offer = await laUnpack(text, 'offer');
+  async function laJoinSession(code) {
+    const hostId = laPeerId(code);
     const pc = new RTCPeerConnection(LA_ICE);
-    let onOpen;
-    const link = { pc, opened: new Promise((r) => { onOpen = r; }) };
-    pc.ondatachannel = (e) => {
-      const ch = e.channel;
-      ch.onopen = () => laJoined(pc, ch, onOpen);
-      ch.onmessage = (ev) => laOnHostMessage(ev.data);
-      ch.onclose = () => { if (LA.ch === ch) laLeave('The host ended the session, or the connection dropped.'); };
+    const ch = pc.createDataChannel('harmony');
+    let sig = null, remoteSet = null, offerSent = false;
+    const queued = [];
+    const cleanup = () => { sig?.close(); };
+    const fail = (msg) => { cleanup(); try { pc.close(); } catch {} throw new Error(msg); };
+
+    try {
+      sig = await laSignal('harmony-' + laRandom(10), (m) => {
+        if (m.src !== hostId) return;
+        if (m.type === 'ANSWER') {
+          remoteSet = pc.setRemoteDescription(m.payload.sdp).catch(() => {});
+        } else if (m.type === 'CANDIDATE') {
+          Promise.resolve(remoteSet).then(() => pc.addIceCandidate(m.payload.candidate)).catch(() => {});
+        }
+      });
+    } catch (e) {
+      fail(e.message);
+    }
+    pc.onicecandidate = (e) => {
+      if (!e.candidate) return;
+      const msg = { type: 'CANDIDATE', dst: hostId, payload: { candidate: e.candidate } };
+      if (offerSent) sig.send(msg); else queued.push(msg);
     };
+    await pc.setLocalDescription(await pc.createOffer());
+    sig.send({ type: 'OFFER', dst: hostId, payload: { sdp: pc.localDescription } });
+    offerSent = true;
+    queued.splice(0).forEach((m) => sig.send(m));
+
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('No session found with that code. Check it and try again.')), 15000);
+      ch.onopen = () => { clearTimeout(timer); resolve(); };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed') { clearTimeout(timer); reject(new Error('Could not connect to the host (a strict network may be blocking it).')); }
+      };
+    }).catch((e) => fail(e.message));
+
+    cleanup();                                       // the broker is no longer needed
+    ch.onmessage = (ev) => laOnHostMessage(ev.data);
+    ch.onclose = () => { if (LA.ch === ch) laLeave('The host ended the session, or the connection dropped.'); };
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'failed' && LA.pc === pc) laLeave('The connection to the host failed.');
     };
-    await pc.setRemoteDescription(offer);
-    await pc.setLocalDescription(await pc.createAnswer());
-    await laGathered(pc);
-    link.code = await laPack(pc.localDescription);
-    return link;
+    laJoined(pc, ch);
   }
 
-  function laJoined(pc, ch, resolve) {
+  function laJoined(pc, ch) {
     LA.role = 'guest';
     LA.pc = pc;
     LA.ch = ch;
@@ -1429,7 +1489,6 @@
     laSend(ch, { t: 'ping', n: Date.now() });
     laRefreshBadge();
     ui.now.textContent = 'Connected: waiting for the host...';
-    resolve?.();
   }
 
   function laOnHostMessage(raw) {
@@ -1498,6 +1557,10 @@
     const wasHost = LA.role === 'host';
     if (wasHost) for (const peer of LA.peers) { laSend(peer.ch, { t: 'bye' }); try { peer.pc.close(); } catch {} }
     LA.peers.clear();
+    LA.sig?.close();
+    LA.sig = null;
+    LA.code = '';
+    LA.pending = null;
     if (LA.ch) LA.ch.onclose = null;
     try { LA.pc?.close(); } catch {}
     LA.pc = LA.ch = null;
@@ -1531,7 +1594,7 @@
   function laMenuItems() {
     if (LA.role === 'host') {
       return [
-        { label: 'Invite a listener...', onClick: laHostDialog },
+        { label: 'Show room code...', onClick: laHostDialog },
         { label: `End session (${LA.peers.size} listening)`, onClick: () => laLeave() },
       ];
     }
@@ -1559,6 +1622,7 @@
     modalOpen++;
     let closed = false;
     const d = {
+      body,
       onClose: null,
       close() {
         if (closed) return;
@@ -1608,76 +1672,72 @@
     }
   }
 
-  async function laPaste(box) {
-    try { box.value = (await navigator.clipboard.readText()).trim(); } catch { box.focus(); }
-  }
+  let laHostDialogUpdate = null;
 
   async function laHostDialog() {
-    const d = laDialog('Invite a listener');
-    const status = d.text('Preparing an invite code...');
-    let invite = null;
-    let finished = false;
-    d.onClose = () => { if (!finished && invite) { try { invite.peer.pc.close(); } catch {} } };
-
+    const d = laDialog('Listen Along');
+    const status = d.text('Opening a session...');
+    let code;
     try {
-      invite = await laNewInvite();
+      code = await laHostStart();
     } catch (e) {
-      status.textContent = 'Could not create an invite: ' + (e?.message || e);
+      status.textContent = e.message || String(e);
       d.button('Close', d.close);
       return;
     }
-    status.textContent = '1. Send this invite code to your friend:';
-    const out = d.box(true);
-    out.value = invite.code;
-    d.text('2. Paste the reply code they send back:');
-    const inp = d.box(false);
-    const msg = d.text('');
-
-    const peer = invite.peer;
-    const prevOpen = peer.ch.onopen;
-    peer.ch.onopen = (e) => { prevOpen(e); finished = true; d.close(); };
-
-    d.button('Copy invite', async (b) => { b.textContent = (await laCopy(invite.code, out)) ? 'Copied!' : 'Copy failed'; });
-    d.button('Paste reply', () => laPaste(inp));
-    d.button('Connect', async () => {
-      try {
-        msg.textContent = 'Connecting...';
-        await laAcceptReply(peer, inp.value);
-      } catch (e) {
-        msg.textContent = e.message || String(e);
-      }
+    status.textContent = 'Tell your friends to choose Listen Along > Join a session and enter:';
+    const big = document.createElement('div');
+    big.className = 'la-code';
+    big.textContent = code;
+    status.after(big);
+    const count = d.text('');
+    laHostDialogUpdate = () => {
+      count.textContent = LA.peers.size ? `${LA.peers.size} listening` : 'Waiting for friends to join...';
+    };
+    laHostDialogUpdate();
+    d.onClose = () => { laHostDialogUpdate = null; };
+    d.button('Copy code', async (b) => {
+      const tmp = document.createElement('textarea');
+      tmp.value = code;
+      document.body.appendChild(tmp);
+      b.textContent = (await laCopy(code, tmp)) ? 'Copied!' : 'Copy failed';
+      tmp.remove();
     });
-    d.button('Cancel', d.close);
+    d.button('Done', d.close);
   }
 
-  async function laJoinDialog() {
+  function laJoinDialog() {
     const d = laDialog('Join a listen along');
-    d.text('Paste the invite code from your friend:');
-    const inp = d.box(false);
+    d.text('Enter the room code from your friend:');
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.className = 'la-input';
+    inp.maxLength = 12;
+    inp.spellcheck = false;
+    inp.placeholder = 'ABCDE';
+    inp.addEventListener('input', () => { inp.value = laCleanCode(inp.value); });
+    d.body.appendChild(inp);
     const msg = d.text('');
-    let link = null;
-    let finished = false;
-    d.onClose = () => { if (!finished && link) { try { link.pc.close(); } catch {} } };
+    inp.focus();
 
-    d.button('Paste', () => laPaste(inp));
+    let busy = false;
     const go = d.button('Join', async () => {
-      go.disabled = true;
-      msg.textContent = 'Working out a connection...';
+      const code = laCleanCode(inp.value);
+      if (busy || code.length < 3) return;
+      busy = true;
+      go.disabled = inp.disabled = true;
+      msg.textContent = 'Connecting...';
       try {
-        link = await laAnswerInvite(inp.value);
+        await laJoinSession(code);
+        d.close();
       } catch (e) {
         msg.textContent = e.message || String(e);
-        go.disabled = false;
-        return;
+        go.disabled = inp.disabled = false;
+        busy = false;
+        inp.focus();
       }
-      go.remove();
-      inp.parentNode.querySelector('.la-msg').textContent = 'Send this reply code back to the host:';
-      inp.readOnly = true;
-      inp.value = link.code;
-      msg.textContent = 'Waiting for the host to connect...';
-      d.button('Copy reply', async (b) => { b.textContent = (await laCopy(link.code, inp)) ? 'Copied!' : 'Copy failed'; });
-      link.opened.then(() => { finished = true; d.close(); });
     });
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') go.click(); });
     d.button('Cancel', d.close);
   }
 

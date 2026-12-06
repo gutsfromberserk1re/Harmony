@@ -123,8 +123,8 @@ The provider is a third-party component (GPL-3.0); its source and license are in
 
 Right-click the Harmony icon → **Listen Along**.
 
-**Host:** *Host a session…* → send the invite code to your friend → paste the reply code they send back → *Connect*. Use *Invite a listener…* from the 🎧 badge in the title bar to add more people.
+**Host:** *Host a session…* shows a 5-letter room code. Share it with your friends (up to 8). Click the 🎧 badge in the title bar to show the code again or end the session.
 
-**Guest:** *Join a session…* → paste the invite code → send the reply code back to the host. Once connected you follow whatever the host plays (track, pause/resume, seeking); skip/seek/pause are locked while you listen along, volume stays yours. Everyone streams the audio themselves, only the track and position are shared.
+**Guest:** *Join a session…* → type the code. You then follow whatever the host plays (track, pause/resume, seeking). Skip, seek and pause are locked while you listen along; volume stays yours.
 
-Connections are direct (WebRTC with a public STUN server, no server of ours). On rare strict networks (symmetric NAT) a direct connection may not be possible.
+Everyone streams the audio themselves, only the track and position are shared. The free public PeerJS broker is used just to introduce the two apps, then they connect directly (WebRTC). On rare strict networks (symmetric NAT) a direct connection may not be possible.

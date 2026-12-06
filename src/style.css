@@ -368,3 +368,18 @@ button, input { font-family: var(--mono); }
   -webkit-user-select: text;
 }
 .dlg-btns button:disabled { opacity: 0.4; cursor: default; }
+
+.la-code {
+  align-self: center;
+  padding: 6px 18px;
+  font-size: 26pt;
+  font-weight: bold;
+  letter-spacing: 0.3em;
+  text-indent: 0.3em;
+  color: var(--acc);
+  text-shadow: 0 0 15px var(--acc);
+  user-select: text;
+  -webkit-user-select: text;
+}
+.dlg.la .la-input { font-size: 16pt; letter-spacing: 0.25em; text-align: center; text-transform: uppercase; }
+.dlg.la .la-msg:empty { display: none; }
