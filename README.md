@@ -5,10 +5,10 @@
 Remake of the original python software
 
 <p align="center">
-  <a href="https://github.com/gutsfromberserk1re/Harmony/actions/runs/39566500291/artifacts/12330523400">
+  <a href="https://github.com/gutsfromberserk1re/Harmony/actions/runs/47638047663/artifacts/15982433612">
     <img src="https://img.shields.io/badge/⬇%20Download-Harmony%20for%20Windows-7C83FD?style=for-the-badge&logo=windows&logoColor=white" alt="Download Harmony for Windows">
   </a>
-  <a href="https://github.com/gutsfromberserk1re/hamonyr">
+  <a href="https://github.com/gutsfromberserk1re/harmony">
     <img src="https://img.shields.io/badge/Source%20Code-GitHub-24292F?style=for-the-badge&logo=github&logoColor=white" alt="View source code on GitHub">
   </a>
 </p>
